@@ -4,6 +4,8 @@
 
 ui/opensnitch/proto/
 daemon/ui/protocol/
+ui-tui/protocol/
+ui-tui/opensnitch-tui
 
 .vscode/
 .idea/
