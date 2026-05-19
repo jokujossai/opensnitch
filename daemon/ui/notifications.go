@@ -21,7 +21,21 @@ import (
 	"github.com/evilsocket/opensnitch/daemon/ui/config"
 	"github.com/evilsocket/opensnitch/daemon/ui/protocol"
 	"golang.org/x/net/context"
+	"google.golang.org/grpc/metadata"
 )
+
+// clientNameMetaKey identifies the daemon to the UI on every outgoing gRPC
+// call. The UI uses it to disambiguate multiple daemons that share the same
+// transport-level peer (e.g. several daemons connecting over the same unix
+// socket path, where context.peer() reports "unix:" for all of them).
+const clientNameMetaKey = "clientname"
+
+// withClientName returns a context carrying the daemon's hostname as
+// outgoing gRPC metadata, so the UI can key nodes by name rather than by
+// transport peer.
+func withClientName(ctx context.Context) context.Context {
+	return metadata.AppendToOutgoingContext(ctx, clientNameMetaKey, core.GetHostname())
+}
 
 // NewReply constructs a new protocol notification reply
 func NewReply(rID uint64, replyCode protocol.NotificationReplyCode, data string) *protocol.NotificationReply {
@@ -346,7 +360,7 @@ func (c *Client) Subscribe() {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second*10)
 	defer cancel()
 
-	clientCfg, err := c.client.Subscribe(ctx, c.getClientConfig())
+	clientCfg, err := c.client.Subscribe(withClientName(ctx), c.getClientConfig())
 	if err != nil {
 		log.Error("Subscribing to GUI %s", err)
 		// When connecting to the GUI via TCP, sometimes the notifications channel is
@@ -376,7 +390,7 @@ func (c *Client) listenForNotifications() {
 	// open the stream channel
 	streamReply := &protocol.NotificationReply{Id: 0, Code: protocol.NotificationReplyCode_OK}
 	c.Lock()
-	c.streamNotifications, err = c.client.Notifications(ctx)
+	c.streamNotifications, err = c.client.Notifications(withClientName(ctx))
 	c.Unlock()
 	if err != nil {
 		log.Error("establishing notifications channel %s", err)

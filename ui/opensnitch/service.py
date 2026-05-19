@@ -679,14 +679,42 @@ class UIService(ui_pb2_grpc.UIServicer, QtWidgets.QGraphicsObject):
                 )
 
         return _title, tmpl
-    def _get_peer(self, peer):
-        """
+    # gRPC metadata key the daemon uses to identify itself. Lower-case per
+    # gRPC convention. See daemon/ui/notifications.go: withClientName().
+    CLIENT_NAME_META = "clientname"
+
+    def _get_peer(self, peer_or_context):
+        """Resolve a node identity tuple (proto, addr).
+
         server          -> client
         127.0.0.1:50051 -> ipv4:127.0.0.1:52032
         [::]:50051      -> ipv6:[::1]:59680
         0.0.0.0:50051   -> ipv6:[::1]:59654
+        unix socket     -> unix: (the transport peer is the same for every
+                                   daemon, so we disambiguate using the
+                                   'clientname' metadata when a gRPC
+                                   ServicerContext is supplied)
         """
-        return self._nodes.get_addr(peer)
+        if hasattr(peer_or_context, "peer"):
+            peer_str = peer_or_context.peer()
+            md = peer_or_context.invocation_metadata() or ()
+        else:
+            peer_str = peer_or_context
+            md = ()
+
+        proto, addr = self._nodes.get_addr(peer_str)
+        if proto in ("unix", "unix-abstract"):
+            for entry in md:
+                # grpcio returns either Metadatum (with .key/.value
+                # attributes) or plain (key, value) tuples depending on the
+                # version; handle both.
+                key = getattr(entry, "key", None)
+                value = getattr(entry, "value", None)
+                if key is None and isinstance(entry, (tuple, list)) and len(entry) >= 2:
+                    key, value = entry[0], entry[1]
+                if key == self.CLIENT_NAME_META and value:
+                    return proto, value
+        return proto, addr
 
     def _delete_node(self, peer):
         try:
@@ -908,7 +936,7 @@ class UIService(ui_pb2_grpc.UIServicer, QtWidgets.QGraphicsObject):
         self._on_close()
 
     def PostAlert(self, alert, context):
-        proto, addr = self._get_peer(context.peer())
+        proto, addr = self._get_peer(context)
         self._add_alert_trigger.emit(proto, addr, alert)
         return ui_pb2.MsgResponse(id=0)
 
@@ -918,7 +946,7 @@ class UIService(ui_pb2_grpc.UIServicer, QtWidgets.QGraphicsObject):
             if Utils.check_versions(request.stats.daemon_version):
                 self._version_warning_trigger.emit(request.stats.daemon_version, version)
 
-            proto, addr = self._get_peer(context.peer())
+            proto, addr = self._get_peer(context)
             # do not update db here, do it on the main thread
             self._update_stats_trigger.emit(proto, addr, request)
             #else:
@@ -944,9 +972,9 @@ class UIService(ui_pb2_grpc.UIServicer, QtWidgets.QGraphicsObject):
 
         # TODO: allow connections originated from ourselves: os.getpid() == request.pid)
         self._asking = True
-        peer = context.peer()
-        proto, addr = self._get_peer(peer)
-        hostname = self._nodes.get_node_hostname("%s:%s" % (proto, addr))
+        proto, addr = self._get_peer(context)
+        peer = "%s:%s" % (proto, addr)
+        hostname = self._nodes.get_node_hostname(peer)
         rule, timeout_triggered = self._prompt_dialog.promptUser(request, self._is_local_request(proto, addr), peer)
         self._last_ping = datetime.now()
         self._asking = False
@@ -997,16 +1025,20 @@ class UIService(ui_pb2_grpc.UIServicer, QtWidgets.QGraphicsObject):
             context.cancel()
             return
         try:
+            proto, addr = self._get_peer(context)
+            # Resolve here so the worker thread keys nodes by the same
+            # identity later RPCs will resolve to (otherwise a unix-socket
+            # peer collides across daemons).
+            resolved_peer = "%s:%s" % (proto, addr)
             self._node_actions_trigger.emit({
                     'action': self.NODE_ADD,
-                    'peer': context.peer(),
+                    'peer': resolved_peer,
                     'node_config': node_config
                  })
             # force events processing, to add the node ^ before the
             # Notifications() call arrives.
             self._app.processEvents()
 
-            proto, addr = self._get_peer(context.peer())
             if self._is_local_request(proto, addr) == False:
                 hostname = self._nodes.get_node_hostname("%s:%s" % (proto, addr))
                 body = "{0}".format(context.peer())
@@ -1038,7 +1070,7 @@ class UIService(ui_pb2_grpc.UIServicer, QtWidgets.QGraphicsObject):
         local_peer = context.peer()
         self.logger.info("channel started: %s", repr(local_peer))
 
-        proto, addr = self._get_peer(context.peer())
+        proto, addr = self._get_peer(context)
         node_addr = f"{proto}:{addr}"
         cur_node = self._nodes.get_node(node_addr)
         if cur_node is None:
@@ -1065,7 +1097,7 @@ class UIService(ui_pb2_grpc.UIServicer, QtWidgets.QGraphicsObject):
             self._nodes.stop_notifications(node_addr)
             self._node_actions_trigger.emit(
                 {'action': self.NODE_DELETE,
-                 'peer': local_peer,
+                 'peer': node_addr,
                  })
 
             self._status_change_trigger.emit(False)

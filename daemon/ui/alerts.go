@@ -123,6 +123,6 @@ func (c *Client) dispatchAlert(pbAlert protocol.Alert) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	c.client.PostAlert(ctx, &pbAlert, grpc.UseCompressor(gzip.Name))
+	c.client.PostAlert(withClientName(ctx), &pbAlert, grpc.UseCompressor(gzip.Name))
 	cancel()
 }
